@@ -2,7 +2,10 @@
 
 > **Your Data. Your Questions. Instant SQL.** — *Text2SQL Natural Language Query Engine*
 
-SQLMind lets users upload spreadsheets or databases, explore auto-discovered ER relationships and table previews, ask plain-English analytical questions, and immediately get verified SQL queries, interactive charts, and tabular results.
+- **Live App (Vercel):** `https://sql-mind-ecru.vercel.app/`
+- **Backend API (Modal):** `https://rushikeshsk2105--sqlmind-api-fastapi-app.modal.run/api/health`
+
+SQLMind lets users upload spreadsheets or databases, explore auto-discovered ER relationships, full schemas/DDL, and table previews, ask plain-English analytical questions, and immediately get verified SQL queries, interactive charts, and tabular results.
 
 ---
 
@@ -23,22 +26,23 @@ SQLMind lets users upload spreadsheets or databases, explore auto-discovered ER 
 | **Frontend** | React 18, Vite 6, Tailwind CSS v4, Lucide Icons, custom responsive SVG charting & ER visualizer |
 | **Backend API** | Python 3.11+, FastAPI, Uvicorn, Starlette `run_in_threadpool` |
 | **AI & Orchestration** | LangGraph (`StateGraph`), OpenAI SDK (OpenAI-compatible endpoint: Gemini / OpenAI / OpenRouter / local vLLM), `tiktoken` |
-| **Vector Search & Embeddings** | Qdrant (`schema_index` + `value_index`), `sentence-transformers` (`BAAI/bge-small-en-v1.5`) |
+| **Vector Search & Embeddings** | Qdrant (`schema_index` + `value_index`, local disk or **Qdrant Cloud**), `sentence-transformers` (`BAAI/bge-small-en-v1.5`) |
 | **Query & Graph Engine** | DuckDB (with `sqlite` read-only attachment), `sqlglot` (AST validation & column qualification), NetworkX, Pandas, OpenPyXL |
 | **Tracking Database** | Neon Serverless Postgres (`psycopg`) with automatic local SQLite fallback |
+| **Cloud Deployment** | **Vercel** (frontend SPA), **Modal** (serverless FastAPI + `modal.Volume`), **Qdrant Cloud**, **Neon Postgres** |
 
 ---
 
 ## Hosting Architecture
 
-| **Component** | **Target Host** | **Notes** |
+| **Component** | **Live Host** | **Notes** |
 |---|---|---|
-| **Frontend UI** | **Vercel** | Static Vite build (`frontend/dist`) connecting to Modal via `VITE_API_BASE` or [`frontend/vercel.json`](frontend/vercel.json) |
-| **User & Activity DB** | **Neon Postgres** | Stores `sqlmind_users` & `sqlmind_activity` via `DATABASE_URL` |
-| **Vector Store** | **Qdrant Cloud** | Persistent 1 GB free cluster storing `schema_index` & `value_index` (`QDRANT_URL`, `QDRANT_API_KEY`) |
-| **Backend API & Engine** | **Modal** (`modal.com`, Free $30/mo) | Serverless FastAPI (`backend/modal_app.py`), DuckDB/SQLite + `BAAI/bge-small-en-v1.5` (2 GB RAM) + persistent `modal.Volume` |
+| **Frontend UI** | **Vercel** (`https://sql-mind-ecru.vercel.app/`) | Static Vite build (`Root Directory: frontend`) calling Modal via `VITE_API_BASE` ([App.jsx](frontend/src/App.jsx)) |
+| **Backend API & Engine** | **Modal** (`https://rushikeshsk2105--sqlmind-api-fastapi-app.modal.run`) | [modal_app.py](backend/modal_app.py) (`2 GiB` RAM, scale-to-zero, `sqlmind-data` persistent volume, [bootstrap.py](backend/bootstrap.py) cold-start seeding) |
+| **Vector Store** | **Qdrant Cloud** (Free 1 GB) | Persistent `schema_index` & `value_index` scoped by `db_id` ([indexer.py](backend/indexer.py)) |
+| **User & Activity DB** | **Neon Postgres** | Auto-created `sqlmind_users` & `sqlmind_activity` ([activity_store.py](backend/activity_store.py)) |
 
-*(See [`ref.md`](ref.md) for the complete architecture & step-by-step Modal + Neon + Qdrant + Vercel deployment guide, and [`dev_ref.md`](dev_ref.md) for interview & engineering deep-dives.)*
+*(See [`ref.md`](ref.md) for the complete architecture, system design trade-offs, and exact end-to-end deployment record; see [`dev_ref.md`](dev_ref.md) for interview Q&A.)*
 
 ---
 
@@ -59,7 +63,7 @@ cd ..
 
 ### 3. Configure `.env`
 
-Create a `.env` file in the repository root:
+Copy [`.env.example`](.env.example) to `.env` in the repository root and set your `LLM_API_KEY`:
 
 ```dotenv
 # LLM Endpoint (Gemini OpenAI-compatible / OpenAI / OpenRouter / local)

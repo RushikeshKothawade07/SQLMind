@@ -200,3 +200,11 @@ Memorize these numbers — quoting real thresholds makes answers unmistakably au
   - Multi-encoding CSV fallback (`utf-8`, `utf-8-sig`, `latin1`), `to_snake_case` identifier normalization + collision suffixing (`col_2`).
   - `db_id` sanitization preventing path traversal (`Path(clean_db_id)` inside `uploads_dir`).
   - Read-only DuckDB connections + 5s interrupt timer + AST allowlist ensure neither uploads nor generated queries can mutate catalog metadata or run system commands.
+
+#### Q21. Walk through a real production issue you debugged during your Vercel + Modal deployment.
+- **Scenario**: After deploying the frontend (`https://sql-mind-ecru.vercel.app/`) and Modal backend, entering Name + Email on the Welcome modal failed with a browser CORS error on `POST /api/session`.
+- **Root-Cause Diagnosis**:
+  1. Instead of guessing at FastAPI's `CORSMiddleware`, we inspected the production compiled JS bundle served by Vercel and found `VITE_API_BASE` had been set to the **Modal web dashboard URL** (`https://modal.com/apps/<user>/main/deployed/sqlmind-api`) instead of the **Modal ASGI endpoint** (`https://<user>--sqlmind-api-fastapi-app.modal.run`). Calling the dashboard UI triggered cross-origin rejection with no `Access-Control-Allow-Origin` header.
+  2. Probing `OPTIONS` and `POST /api/session` directly against the `.modal.run` endpoint with `Origin: https://sql-mind-ecru.vercel.app` proved FastAPI CORS already returned HTTP `200` + `Access-Control-Allow-Origin`.
+  3. On the first Vercel redeploy, Vite's build cache/environment scope kept serving the old URL until **Production** `VITE_API_BASE` was updated cleanly and redeployed **without Build Cache** (because Vite inlines `import.meta.env.VITE_*` at build time, not runtime).
+- **Takeaway**: Always verify compiled frontend bundles + preflight `OPTIONS` headers directly when debugging CORS, keep environment scopes (`Production` vs `Preview`) clean, and bypass proxy timeouts (`VITE_API_BASE`) rather than routing long AI calls through serverless frontend rewrites.

@@ -1,22 +1,30 @@
-# SQLMind — System Architecture & Application Reference (`ref.md`)
+# SQLMind — System Architecture, Design Decisions & Deployment Reference (`ref.md`)
 
-> **One-stop technical reference** covering every backend stage, frontend component, API contract, logging path, visualization rule, and deployment blueprint in **SQLMind** (*"Your Data. Your Questions. Instant SQL."*).
+> **One-stop end-to-end technical reference** covering system architecture, design decisions & trade-offs, backend RAG/LangGraph pipeline internals, frontend UX & visualization rules, API/env contracts, and the exact **Vercel + Modal + Qdrant Cloud + Neon** production deployment playbook for **SQLMind** (*"Your Data. Your Questions. Instant SQL."*).
+
+- **Live Frontend (Vercel):** `https://sql-mind-ecru.vercel.app/`
+- **Live Backend API (Modal):** `https://rushikeshsk2105--sqlmind-api-fastapi-app.modal.run`
 
 ---
 
-## 1. End-to-End Architecture
+## 1. End-to-End Architecture & Cloud Topology
 
 ```mermaid
 flowchart TD
-    Visitor[User Browser React + Tailwind SPA] -->|1. Name + Email Welcome Modal| SESS[POST /api/session]
-    SESS --> STORE[(Neon Postgres or Local SQLite\nsqlmind_users + sqlmind_activity)]
+    Visitor[User Browser React 18 + Tailwind SPA\nVercel: sql-mind-ecru.vercel.app] -->|VITE_API_BASE HTTPS| MODAL[Modal Serverless ASGI Container\nrushikeshsk2105--sqlmind-api-fastapi-app.modal.run\n2 GiB RAM, min=0, max=1, BAAI/bge-small-en-v1.5]
+
+    MODAL -->|Cold-Start Seed & Index| BOOT[backend/bootstrap.py\n/app/starter_data -> /app/data]
+    MODAL <-->|Persistent Disk + Middleware Commit| VOL[(Modal Volume: sqlmind-data\nuploads/, bird/, fk_graphs.json, logs/)]
+
+    Visitor -->|1. Name + Email Welcome Modal| SESS[POST /api/session]
+    SESS --> STORE[(Neon Serverless Postgres\nsqlmind_users + sqlmind_activity\nLocal fallback: data/activity.sqlite)]
 
     Visitor -->|2. Upload .csv / .xlsx / .sqlite / .db| UP[POST /api/upload]
     UP -->|with log_user_context| ING[backend/indexer.py]
     ING -->|.csv/.xlsx -> snake_case| DUCKDB[(data/uploads/db_id.duckdb)]
     ING -->|.sqlite/.db| UP_SQL[(data/uploads/db_id.sqlite)]
-    ING -->|Schema + 2..500 Categorical Values| QDRANT[(Qdrant Local\nschema_index + value_index)]
-    ING -->|Explicit + Inferred >75% FKs + 5 Suggested Qs| FKG[(data/fk_graphs.json)]
+    ING -->|Schema + 2..500 Categorical Values| QDRANT[(Qdrant Cloud or Local Qdrant\nschema_index + value_index\nFiltered by db_id KEYWORD index)]
+    ING -->|Explicit + Inferred >75% FKs + 5 Suggested Qs| VOL
     ING -->|1 LLM Enrichment Call| LOGS[(logs/YYYY-MM-DD/*.md)]
 
     Visitor -->|3. Ask Natural Language Question| QAPI[POST /api/query]
@@ -30,7 +38,7 @@ flowchart TD
     end
 
     N1 <--> QDRANT
-    N1 <--> FKG
+    N1 <--> VOL
     N2 <-->|Prompt Logs with User Name/Email| LOGS
     N4 <-->|Read-Only Execution| DUCKDB
     N4 <-->|Read-Only ATTACH TYPE sqlite| UP_SQL
@@ -44,27 +52,25 @@ flowchart TD
 
 ---
 
-## 2. User Journey & Frontend Workflow (`frontend/src/App.jsx`)
+## 2. User Journey & Frontend Architecture (`frontend/src/App.jsx`)
 
 1. **Welcome Gate (Zero-Authentication Visitor Capture)**:
-   - On first page load without saved visitor metadata (`localStorage` key `sqlmind_visitor_v1`), a welcome modal prompts for **Name** and **Email** (no password/OAuth).
-   - Submits `POST /api/session` -> upserts `sqlmind_users` and inserts a `session` event into `sqlmind_activity`.
-   - Navbar displays `<SqlMindLogo />`, **"Hey {Name}"** badge (clickable to switch user), and an optional **"How Indexing Works"** modal trigger ([`INGESTION_STAGES`](file:///d:/text2sql/frontend/src/App.jsx#L49)).
-2. **Data Hub (Always Accessible Above Query Input)**:
-   - **Ingested DB Selector**: Switch between pre-loaded datasets or uploaded files (`source` badge, table count, FK count). Users can delete uploaded DBs via `DELETE /api/databases/{db_id}`.
-   - **Drag-and-Drop Multi-Format Uploader**: Accepts `.csv` (multiple CSVs combined into one relational database), multi-sheet `.xlsx`, `.sqlite`, `.db`, `.sqlite3`. Displays real-time ingestion summary (tables, schema/value vector counts, discovered explicit/inferred FKs).
+   - On initial load without saved visitor metadata (`localStorage` key `sqlmind_visitor`), a modal prompts for **Name** and **Email**.
+   - Calls `POST /api/session` via [`apiUrl`](file:///d:/text2sql/frontend/src/App.jsx#L40) (`VITE_API_BASE` in production, relative `/api/*` via [`vite.config.js`](file:///d:/text2sql/frontend/vite.config.js) locally) -> upserts `sqlmind_users` and records a `session` event in `sqlmind_activity`.
+   - Top bar displays `<SqlMindLogo />`, **"Hey {Name}"** badge (clickable to switch user), and a **"How Indexing Works"** modal ([`INGESTION_STAGES`](file:///d:/text2sql/frontend/src/App.jsx#L50)).
+2. **Data Hub & Default Dataset (`bollywood_movies`)**:
+   - [`fetchDatabases`](file:///d:/text2sql/frontend/src/App.jsx#L896) selects `bollywood_movies` (fallback `bollywood_full_github`) by default and syncs `sourceScope` (`Ingested DB` vs `Uploads`) on initial load.
+   - **Drag-and-Drop Multi-Format Uploader**: Accepts `.csv` (multiple CSVs combined into one relational database), multi-sheet `.xlsx`, `.sqlite`, `.db`, and `.sqlite3`. Displays ingestion stats (tables, schema/value vector counts, explicit vs. inferred FK edges) and supports deleting uploaded DBs (`DELETE /api/databases/{db_id}`).
    - **Dataset Explorer, Schema Viewer & ER Diagram**:
-     - Interactive [`ErSchemaDiagram`](file:///d:/text2sql/frontend/src/App.jsx#L351) rendering up to 12 tables with `PK` badges, `FK` badges, solid cyan explicit join lines, and dashed amber inferred join lines.
-     - Clicking any table fetches live `SELECT * FROM <table> LIMIT 5` via `GET /api/databases/{db_id}/preview` and displays its columns + top 5 rows.
-     - Dedicated **View Schema** button (in Dataset Details and the collapsed Active Dataset strip) opens a Schema Explorer modal with column types, `PK`/`FK` badges, semantic descriptions, sample values, join relationships, and copyable `CREATE TABLE` DDL.
-   - **5 Suggested / Sample Question Cards**: One-click cards/chips that immediately populate and/or run analytical queries for the active database (defaulting to `bollywood_movies`).
-3. **Query Command Bar & Latency Strip**:
-   - Single clean query box (`Your Data. Your Questions. Instant SQL.` / `⌘/Ctrl + ↵` shortcut) + `Run Trace` button with live elapsed timer & estimated duration bar.
-   - After execution, displays a clean **Latency Bar** (End-to-End ms + Retrieval / LLM / Execution split) alongside **`Inspect Backend Steps (5)`** (opening the 5-node pipeline modal with matched values, subgraph SVG, pruned DDL, 3 candidates + AST verdicts, repair diffs, and consensus clusters).
+     - Interactive [`ErSchemaDiagram`](file:///d:/text2sql/frontend/src/App.jsx#L381) rendering up to 12 tables with `PK`/`FK` badges, solid cyan explicit join edges, and dashed amber inferred join edges.
+     - Clicking any table fetches live `SELECT * FROM <table> LIMIT 5` via `GET /api/databases/{db_id}/preview`.
+     - Dedicated **View Schema** button (in both **Selected Dataset Details** and the collapsed **Active Dataset** strip) opens the **Schema Explorer Modal** ([`formatTableDdl`](file:///d:/text2sql/frontend/src/App.jsx#L83)) with searchable columns, SQL types, `PK`/`FK` badges, semantic descriptions, sample values, detected join paths, and one-click `CREATE TABLE` DDL copy (`CopySqlButton` / `SqlCodeBlock`).
+   - **5 Suggested / Sample Question Cards & Command Bar Chips**: `slice(0, 5)` cards and quick chips execute or populate grounded analytical queries cleanly.
+3. **Query Command Bar, State Reset & Latency Strip**:
+   - Running a new query resets prior `traceData`, `rowFilter`, and `pipelineInspectorOpen` cleanly so stale plots/results never linger while the next query runs.
+   - Displays a live elapsed progress bar (`estimatedQuerySec`), **Latency Bar** (`total_latency_ms` + Retrieval / LLM / Execution split), and **`Inspect Backend Steps (5)`** modal showing matched values, NetworkX subgraph, pruned vs. full DDL token savings, all 3 parallel candidates, AST verdicts, repair diffs, and consensus clusters.
 4. **Query & Visual Output**:
-   - **Generated SQL Query** (syntax-highlighted [`SqlCodeBlock`](file:///d:/text2sql/frontend/src/components/SqlAndChart.jsx#L85) + Copy button).
-   - **Intelligent Plots** ([`AutoChart`](file:///d:/text2sql/frontend/src/components/SqlAndChart.jsx#L1244)) with `Plot + Table` / `Plot` / `Table` toggle, **Axes** customization, and **SVG** / **CSV** exports.
-   - **Result Data Grid** with instant client-side row filtering and clear diagnostic banners on 0-row returns or execution failures.
+   - Syntax-highlighted [`SqlCodeBlock`](file:///d:/text2sql/frontend/src/components/SqlAndChart.jsx#L85) + [`AutoChart`](file:///d:/text2sql/frontend/src/components/SqlAndChart.jsx#L1244) (`Plot + Table` / `Plot` / `Table` toggle, interactive Axes/Sort/Limit/Avg Line controls, SVG & CSV exports) + filterable data grid.
 
 ---
 
@@ -72,181 +78,144 @@ flowchart TD
 
 ### 3.1 Multi-Format Ingestion & Indexing (`backend/indexer.py`)
 
-All databases — whether uploaded CSVs, multi-sheet Excel workbooks, or SQLite `.sqlite`/`.db` files — run through a **unified analytical engine (DuckDB)**:
-
-1. **Ingestion (`ingest_uploaded_files`)**:
-   - `.sqlite` / `.sqlite3` / `.db`: Validates the 16-byte SQLite header (`b"SQLite format 3\x00"`), rejects empty DBs, and stores `data/uploads/{db_id}.{ext}`. Read queries later attach it zero-copy via `ATTACH '<path>' AS attached_db (TYPE sqlite, READ_ONLY)`.
-   - `.xlsx` (`openpyxl` + `pandas.ExcelFile`) & `.csv` (`pandas.read_csv`): Normalizes workbook sheet names, file stems, and column names via `to_snake_case`, deduplicates collisions, coerces compatible types, and materializes permanent relational tables inside `data/uploads/{db_id}.duckdb`.
+1. **Unified Analytical Engine (`ingest_uploaded_files`)**:
+   - `.sqlite` / `.sqlite3` / `.db`: Validates the 16-byte SQLite header (`b"SQLite format 3\x00"`), rejects empty DBs, stores `uploads/{db_id}.{ext}`, and queries zero-copy via DuckDB `ATTACH '<path>' AS attached_db (TYPE sqlite, READ_ONLY)`.
+   - `.xlsx` (`openpyxl` + `pandas.ExcelFile`) & `.csv` (multi-encoding fallback `utf-8`, `utf-8-sig`, `latin1`): Normalizes sheet/file/column names with [`to_snake_case`](file:///d:/text2sql/backend/indexer.py#L43), deduplicates column collisions (`col_2`), and materializes tables inside `uploads/{db_id}.duckdb`.
 2. **Schema & Value Profiling (`introspect_database`)**:
-   - Reads `SHOW TABLES`, `DESCRIBE`, row counts, and up to `SAMPLE_VALUES_PER_COL = 5` non-null values from at most `SAMPLE_SCAN_LIMIT = 10000` rows per table.
-   - **Categorical Value Extraction (`_extract_categorical_values`)**: Filters string/text columns strictly to cardinality `2 <= count <= 500` (`MIN_CATEGORICAL_CARDINALITY = 2`, `MAX_CATEGORICAL_CARDINALITY = 500`, stopping scan with `LIMIT 501`) and string length `< 50` chars (`MAX_CATEGORICAL_STR_LEN = 50`). This indexes discriminative filter entities (`"Alameda"`, `"Charter"`, `"Paid"`) into Qdrant without embedding UUIDs, timestamps, or prose notes.
-3. **Explicit & Implicit Foreign-Key Graph (`_extract_explicit_fks` + `_infer_implicit_fks`)**:
-   - Extracts declared FKs (`PRAGMA foreign_key_list` for SQLite; `duckdb_constraints()` for DuckDB).
-   - For table pairs lacking an explicit edge, `_is_candidate_join_pair` pairs integer-compatible or string-compatible key columns (blocking booleans, floats, and generic columns in `_GENERIC_COL_NAMES` like `status`, `date`, `type`, `amount`) where names match, end in `_id`, or follow `id <-> <singular_table>_id`.
-   - Computes distinct value overlap across up to `FK_OVERLAP_SCAN_LIMIT = 50000` rows (`LIMIT 5000` distincts): creates an `inferred` NetworkX edge (`overlap_pct`) whenever `len(S1 & S2) / min(len(S1), len(S2)) > 0.75` (`FK_OVERLAP_THRESHOLD = 0.75`) and both columns have `>= 2` distinct values.
-   - Persists the entire schema + edge topology + cached `suggested_questions` in `data/fk_graphs.json`.
-4. **LLM Enrichment & Suggested Questions (`_enrich_schema_with_llm`)**:
-   - Sends 1 structured JSON call (`stage: "indexer_schema_enrichment"`) per database containing table names, column names/types, existing comments, up to 3 sample values/col, and discovered join edges.
-   - Returns:
-     1. Concise `table_summary` and per-column descriptions (merged onto NetworkX nodes and Qdrant docs).
-     2. **5 grounded analytical `suggested_questions`** cached directly on `graph.graph["suggested_questions"]` so the UI loads suggestions instantly with zero extra LLM calls. (For built-in benchmark datasets in `dev.json`, [`_load_sample_questions_by_db`](file:///d:/text2sql/backend/main.py#L74) supplies benchmark questions instead.)
-5. **Embedding Model & Scoped Qdrant Indexing (`BAAI/bge-small-en-v1.5`)**:
-   - Loaded once per process via `@lru_cache(maxsize=2)` in [`get_embedder`](file:///d:/text2sql/backend/indexer.py#L54) (`SentenceTransformer("BAAI/bge-small-en-v1.5")`), a lightweight BERT-architecture contrastive bi-encoder producing **384-dimensional** L2-normalized vectors (`max_seq_length = 512`) with **Cosine** similarity in Qdrant (`normalize_embeddings=True`, `EMBED_BATCH_SIZE = 128`).
-   - Why this model: small memory/CPU footprint (~33M params), strong English retrieval quality, zero external embedding API cost, and fast CPU encoding of both schema metadata (`schema_index`) and short categorical literals (`value_index`).
-   - Uses deterministic `uuid.uuid5(uuid.NAMESPACE_DNS, ...)` point IDs and attaches `"db_id"` in every payload so multi-tenant queries filter safely over shared `schema_index` and `value_index` collections.
-   - Re-uses the process-wide `qdrant_session()` (`threading.RLock`) during `/api/upload` to prevent Qdrant local-disk `.lock` contention, then forces `get_fk_graphs(force_reload=True)`.
-
----
+   - Collects column names, types, row counts, and up to `SAMPLE_VALUES_PER_COL = 5` non-null samples across at most `SAMPLE_SCAN_LIMIT = 10000` rows per table.
+   - **Categorical Value Extraction ([`_extract_categorical_values`](file:///d:/text2sql/backend/indexer.py#L206))**: Indexes string values strictly when distinct cardinality is `2 <= count <= 500` (`LIMIT 501` early stop) and string length `< 50` chars, indexing discriminative filter entities (`"Shah Rukh Khan"`, `"Charter"`, `"Paid"`) while blocking UUIDs, timestamps, URLs, and long overviews.
+3. **Explicit & Implicit Foreign-Key Graph ([`_extract_explicit_fks`](file:///d:/text2sql/backend/indexer.py#L239) + [`_infer_implicit_fks`](file:///d:/text2sql/backend/indexer.py#L317))**:
+   - Reads declared FKs (`PRAGMA foreign_key_list` for SQLite; `duckdb_constraints()` for DuckDB).
+   - For table pairs lacking an explicit edge, [`_is_candidate_join_pair`](file:///d:/text2sql/backend/indexer.py#L297) pairs type-compatible keys (int-with-int or text-with-text; blocking floats, booleans, and `_GENERIC_COL_NAMES` like `status`, `date`, `type`, `amount`) where column names match, end in `_id`, or match `id <-> <singular_table>_id`.
+   - Computes distinct overlap across up to `FK_OVERLAP_SCAN_LIMIT = 50000` rows (`LIMIT 5000` distincts): creates an `inferred` NetworkX edge whenever `len(S1 & S2) / min(len(S1), len(S2)) > 0.75` and both columns have `>= 2` distinct values. Persists graph + metadata + cached `suggested_questions` into `fk_graphs.json`.
+4. **LLM Enrichment & 5 Suggested Questions ([`_enrich_schema_with_llm`](file:///d:/text2sql/backend/indexer.py#L385))**:
+   - Makes 1 structured JSON call per indexed database (`stage: "indexer_schema_enrichment"`) passing compact schemas, up to 3 samples/col, and join edges; returns `table_summary`, per-column descriptions, and **5 grounded analytical `suggested_questions`** cached in `fk_graphs.json` (benchmark datasets with entries in `dev.json` merge sample questions via [`_load_sample_questions_by_db`](file:///d:/text2sql/backend/main.py#L74)).
+5. **Embeddings & Dual-Mode Qdrant Client (`BAAI/bge-small-en-v1.5` + [`create_qdrant_client`](file:///d:/text2sql/backend/indexer.py#L889))**:
+   - [`get_embedder`](file:///d:/text2sql/backend/indexer.py#L54) caches `SentenceTransformer("BAAI/bge-small-en-v1.5")` (`~33M` params, **384-dim** unit L2 vectors, `512` max tokens, Cosine similarity, `EMBED_BATCH_SIZE = 128`).
+   - [`create_qdrant_client`](file:///d:/text2sql/backend/indexer.py#L889) connects to **Qdrant Cloud** (`QdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key)`) when `QDRANT_URL` is configured, or falls back seamlessly to embedded local storage (`QdrantClient(path=str(settings.qdrant_path))`).
+   - [`_ensure_collection`](file:///d:/text2sql/backend/indexer.py#L712) automatically creates a **`PayloadSchemaType.KEYWORD` index on `"db_id"`** whenever `QDRANT_URL` is active, preventing Qdrant Server HTTP 400 errors on filtered deletes/queries.
 
 ### 3.2 Five-Node LangGraph Pipeline (`backend/pipeline.py`)
 
-Compiled once into `pipeline_app = build_pipeline()` (`StateGraph` over `PipelineState`):
+Compiled once into `pipeline_app = build_pipeline()` ([`build_pipeline`](file:///d:/text2sql/backend/pipeline.py#L1297)):
 
-#### Node 1: `schema_linker`
-1. **Phrase Extraction (`_extract_value_query_phrases`)**: Extracts quoted strings, capitalized phrases, numeric tokens, and 1..3-word n-grams (stripping `_STOPWORDS`).
-2. **Value Linking (`value_index`)**: Embeds phrases, queries Qdrant filtered by `db_id`, keeps hits with cosine score `>= 0.78` **or** exact case-insensitive substring match (boosted to `0.99`), keeping top 12 entity matches (`"Table.Column = 'Value'"`).
-3. **Schema Linking (`schema_index`)**: Queries top 18 column/table docs. Selects seed tables combining all value-matched tables + top schema hits (`schema_added < 2` or `score >= max(0.58, top_schema_score - 0.10)` up to 3 schema seeds).
-4. **Bounded Graph Traversal**: For pairs of seed tables, computes `nx.single_source_shortest_path(G, src, cutoff=2)` (`SHORTEST_PATH_CUTOFF = 2`), adding bridging join tables only while `len(linked_set) <= MAX_PRUNED_TABLES` (`10`).
-5. **DDL Pruning & Token Savings**: Formats `pruned_ddl` vs `full_ddl`, counts exact tokens using `tiktoken` (`cl100k_base`), and computes `token_reduction_pct = round(((full_tokens - pruned_tokens) / full_tokens) * 100.0, 2)`. Because `sql_generator` calls the LLM 3 times in parallel (plus up to 2 repairs per candidate), every token pruned from DDL saves `3x–9x` downstream LLM input tokens (up to ~76–92% observed on multi-table DBs like `chinook_sqlite`) while removing distracting irrelevant tables.
-
-#### Node 2: `sql_generator`
-- Fires **3 parallel LLM calls** via `ThreadPoolExecutor(max_workers=3)` using 3 structurally distinct prompting strategies (`_STRATEGIES`):
-  1. `cte_first`: Modular CTE decomposition (`WITH ... AS (...)`).
-  2. `subquery_first`: Nested subqueries / derived tables / `IN` filters.
-  3. `direct_join`: Concise single-block `INNER/LEFT JOIN` + inline `CASE` / `GROUP BY`.
-- Wraps each worker submission with `contextvars.copy_context().run(...)` so user name/email logging propagates cleanly into every thread.
-
-#### Node 3: `ast_guardrail`
-Deterministic multi-layer security & semantic verification via `validate_sql_ast` (`sqlglot.parse(..., read="duckdb")`):
-1. **Single Statement**: Rejects empty or multi-statement (`; DROP ...`) SQL.
-2. **Read-Only Root & AST Walk**: Requires root node in `(Select, Union, Intersect, Except, Subquery)` and walks every child AST node rejecting `_FORBIDDEN_AST_NODES` (`Drop`, `Delete`, `Update`, `Insert`, `Alter`, `Attach`, `Detach`, `Copy`, `Create`, `Command`, `Pragma`, `Merge`, `Set`, `Commit`, `Rollback`, `Transaction`, `LoadData`).
-3. **Scope & Table Catalog Check**: Calls `sqlglot.optimizer.scope.build_scope` to separate CTE aliases from physical `exp.Table` nodes, rejecting any table outside `pruned_schema_map` or prefixed with unauthorized catalogs (`db != "attached_db"`).
-4. **Column Qualification**: Runs `sqlglot.optimizer.qualify(..., dialect="duckdb", validate_qualify_columns=True)` to catch hallucinated columns before touching any database file.
-
-#### Node 4: `execution_repair`
-Executes all AST-approved candidates in parallel (`ThreadPoolExecutor(max_workers=3)`):
-1. **Sandboxed Execution (`execute_readonly_duckdb`)**:
-   - Opens read-only connection, spawns a daemon `threading.Timer(settings.query_timeout_seconds, con.interrupt)` (default `5.0s`), caps returned rows at `MAX_RESULT_ROWS = 2000` (and UI telemetry at `MAX_UI_ROWS = 200`).
-   - Serializes values safely (`Decimal -> float`, `date/datetime -> ISO`, `bytes -> hex/str`).
-2. **Targeted Self-Repair Loop (max `settings.max_repair_retries = 2` per candidate)**:
-   - Triggers LLM debugging (`_repair_candidate_sql`) **only** when:
-     - DuckDB raises an execution/timeout error, **OR**
-     - `row_count == 0` **AND** `_has_string_literal_in_where(sql)` is `True` (AST inspection finding `exp.Where` with `lit.is_string`). *Numeric threshold queries returning 0 rows are NOT repaired, avoiding fabricated rows.*
-   - Re-audits every repaired query with `validate_sql_ast` before re-executing and records unified SQL diffs (`unified_diff`).
-
-#### Node 5: `consensus_selector`
-1. Prioritizes candidates with `status == "success"` and `row_count > 0` (falls back to `zero_rows` only if all failed).
-2. Canonicalizes result cells (`_canonical_cell`: floats rounded to `6` decimal places, `NULL` normalized, stripped strings).
-3. Checks `_has_top_level_order_by(sql)`: preserves row order when `ORDER BY` is present; otherwise sorts both cells within each row and rows across the result set so semantically equivalent queries with reordered columns/rows cluster identically.
-4. Selects the largest consensus cluster (`vote_count`), breaking ties by un-repaired candidates (`retries_used == 0`).
-
----
+1. **`schema_linker` ([L465](file:///d:/text2sql/backend/pipeline.py#L465))**:
+   - [`_extract_value_query_phrases`](file:///d:/text2sql/backend/pipeline.py#L159) extracts quoted strings, capitalized spans, numbers, and 1..3-word n-grams.
+   - Queries `value_index` (cosine `>= 0.78` or case-insensitive exact substring match boosted to `0.99`, top 12 hits) and `schema_index` (top 18 docs; top schema seeds `>= max(0.58, top - 0.10)`).
+   - Expands join paths using bounded NetworkX `nx.single_source_shortest_path(G, src, cutoff=2)` capped at `MAX_PRUNED_TABLES = 10`.
+   - Formats `pruned_ddl` vs `full_ddl`, counting `tiktoken` (`cl100k_base`) tokens: removing irrelevant tables cuts DDL tokens by up to **76.2%–92.3%** (`3x–9x` compounding LLM input token savings across parallel generators + repair calls).
+2. **`sql_generator` ([L694](file:///d:/text2sql/backend/pipeline.py#L694))**:
+   - Launches **3 parallel LLM calls** via `ThreadPoolExecutor(max_workers=3)` across 3 architectural patterns (`cte_first`, `subquery_first`, `direct_join`), copying Python `ContextVar` state with `contextvars.copy_context().run(...)` so per-thread prompt logs record visitor identity cleanly.
+3. **`ast_guardrail` ([L826](file:///d:/text2sql/backend/pipeline.py#L826))**:
+   - [`validate_sql_ast`](file:///d:/text2sql/backend/pipeline.py#L186) parses with `sqlglot(..., read="duckdb")`: enforces single statement, read-only root (`Select`/`Union`/`Intersect`/`Except`/`Subquery`), zero forbidden AST mutations (`Drop`/`Delete`/`Insert`/`Update`/`Alter`/`Attach`/`Create`/`Pragma`/`Copy`, etc.), `build_scope` catalog/table membership check against `pruned_schema_map`, and `sqlglot.optimizer.qualify(..., validate_qualify_columns=True)`.
+4. **`execution_repair` ([L947](file:///d:/text2sql/backend/pipeline.py#L947))**:
+   - [`execute_readonly_duckdb`](file:///d:/text2sql/backend/pipeline.py#L335) runs AST-approved candidates in parallel on read-only connections with a daemon `threading.Timer(5.0, con.interrupt)` timeout and `MAX_RESULT_ROWS = 2000` (`MAX_UI_ROWS = 200` for UI telemetry).
+   - Targeted LLM self-repair (`max_repair_retries = 2`) fires **only** on runtime/timeout errors OR `row_count == 0` paired with a string literal in `WHERE` ([`_has_string_literal_in_where`](file:///d:/text2sql/backend/pipeline.py#L305)), then re-audits via `validate_sql_ast` and records unified SQL diffs ([`_build_sql_diff`](file:///d:/text2sql/backend/pipeline.py#L933)).
+5. **`consensus_selector` ([L1206](file:///d:/text2sql/backend/pipeline.py#L1206))**:
+   - Clusters execution results by canonicalized normalized signatures ([`_canonical_cell`](file:///d:/text2sql/backend/pipeline.py#L1181) rounds floats to `6` decimals; [`_has_top_level_order_by`](file:///d:/text2sql/backend/pipeline.py#L317) decides whether row order is significant vs canonical multiset sorting). Picks the largest consensus cluster, preferring un-repaired (`retries_used == 0`) candidates on ties.
 
 ### 3.3 Intelligent Client-Side Visualization (`frontend/src/components/SqlAndChart.jsx`)
 
-Zero extra LLM latency — runs deterministically on `(columns, rows, question)`:
+Zero extra LLM latency — [`detectChartConfig`](file:///d:/text2sql/frontend/src/components/SqlAndChart.jsx#L332) deterministically inspects `(columns, rows, question)`:
+- [`profileColumns`](file:///d:/text2sql/frontend/src/components/SqlAndChart.jsx#L243) filters ID/code integers, parses formatted numeric strings ([`toFiniteNumber`](file:///d:/text2sql/frontend/src/components/SqlAndChart.jsx#L166)), detects temporal sort keys (`parseTemporalSortKey`), and flags rates/averages (`isRateLike`) so averages never render as percentage Donuts.
+- [`inferQuestionIntent`](file:///d:/text2sql/frontend/src/components/SqlAndChart.jsx#L290) + [`detectPivotOption`](file:///d:/text2sql/frontend/src/components/SqlAndChart.jsx#L301) routes across **8 views**: `kpi`, `histogram` (Sturges binning), `scatter` (OLS regression + Pearson `r`), `line` (area fill + optional `Avg`), `donut` (`2..7` positive sums), `grouped_bar` (clustered/pivoted series), `hbar` (long labels/rankings), and `bar` (`1/2/5` nice ticks + Top-20 default cap on `> 20`-row queries).
 
-- **Column Profiler ([`profileColumns`](file:///d:/text2sql/frontend/src/components/SqlAndChart.jsx#L243))**: Parses formatted numeric strings ([`toFiniteNumber`](file:///d:/text2sql/frontend/src/components/SqlAndChart.jsx#L166)), separates `id`/`code`/`zip` integers from analytical metrics, recognizes dates/years/months/quarters (`parseTemporalSortKey`), and flags rate/average/percentage columns (`isRateLike`).
-- **Question Intent ([`inferQuestionIntent`](file:///d:/text2sql/frontend/src/components/SqlAndChart.jsx#L290))**: Detects `share`/`proportion`, `trend`/`over time`, `correlation`/`vs`, `top`/`ranking`, and `distribution` intent.
-- **2D Auto-Pivoting ([`detectPivotOption`](file:///d:/text2sql/frontend/src/components/SqlAndChart.jsx#L301))**: Detects `(x_dim, series_dim, metric)` shapes (`2 <= series_dim <= 6`, `>= 85%` unique `(x, series)` cells, preferring temporal X-axis) and pivots into multi-line or grouped bar series automatically.
-- **8 Adaptive Views**:
-  1. `kpi` (`rows.length === 1` with numeric metric) — Hero KPI cards + context badges
-  2. `histogram` (`1` numeric column, `>= 6` rows) — Sturges-binned bar chart + Min/Median/Mean/Max
-  3. `scatter` (2+ numeric cols + correlation intent or unique observations) — Numeric axes + OLS regression line + Pearson `r`
-  4. `line` (temporal dimension / trend intent) — Area gradient fill, chronological sort, optional multi-line + `Avg` line
-  5. `donut` (`2..7` non-negative categories, share intent or non-rate counts) — Slice `% share`, center readout, top-6 + `Other` grouping
-  6. `grouped_bar` (2–3 metrics or pivoted series, `<= 20` rows) — Clustered side-by-side series bars
-  7. `hbar` (`> 8` rows, long labels `> 14` chars, or rankings) — Dynamic left margin + multi-series support + `%` share on hover
-  8. `bar` (compact categories) — Dynamic rotated tick layout + `1/2/5` rounded axis steps ([`niceAxisBounds`](file:///d:/text2sql/frontend/src/components/SqlAndChart.jsx#L216)) + Top-20 default cap on `> 20`-row queries
-- Interactive **Axes / Sort / Limit / Avg Line** controls + **SVG export**.
+### 3.4 Multi-Layer Audit Logging & Neon Persistence (`backend/config.py` & `backend/activity_store.py`)
 
----
+1. **Per-LLM Call Markdown Logs (`logs/YYYY-MM-DD/<ts>_<seq>_<stage>_<db_id>.md`)**: [`chat_completion`](file:///d:/text2sql/backend/config.py#L271) writes a pending audit file before calling the LLM and updates it in `finally` with token usage, latency, full prompt/response, and **`User Name` + `User Email`** propagated via [`log_user_context`](file:///d:/text2sql/backend/config.py#L158).
+2. **Query Metrics JSONL (`logs/YYYY-MM-DD/query_metrics.jsonl`)**: [`record_query_metrics_log`](file:///d:/text2sql/backend/config.py#L364) captures latency splits, consensus ratio, and final SQL.
+3. **Neon Postgres Tracking ([`activity_store.py`](file:///d:/text2sql/backend/activity_store.py#L79-L216))**: When `DATABASE_URL` (or `POSTGRES_URL` / `POSTGRES_PRISMA_URL`) is set, [`init_activity_store`](file:///d:/text2sql/backend/activity_store.py#L79) creates and writes to `sqlmind_users` (`ON CONFLICT (email) DO UPDATE`) and `sqlmind_activity` (`session`, `upload`, `delete`, `query`), falling back automatically to `data/activity.sqlite` in local/offline mode.
 
-### 3.4 Multi-Layer Audit Logging & Neon Tracking (`backend/config.py` & `backend/activity_store.py`)
+### 3.5 Container Bootstrap & Modal ASGI Hosting (`backend/bootstrap.py` & `backend/modal_app.py`)
 
-1. **LLM Call Audit Files (`logs/YYYY-MM-DD/<ts>_<seq>_<stage>_<db_id>.md`)**:
-   - [`chat_completion`](file:///d:/text2sql/backend/config.py#L273) writes a pending log before calling the LLM API and updates it in `finally` with status, retry attempts, latency, token usage, full system/user messages, raw response, and **`User Name` + `User Email`**.
-   - [`log_user_context`](file:///d:/text2sql/backend/config.py#L154) (`ContextVar`) + `contextvars.copy_context().run` guarantees parallel worker threads preserve visitor identity.
-2. **Structured Query Telemetry (`logs/YYYY-MM-DD/query_metrics.jsonl`)**:
-   - [`record_query_metrics_log`](file:///d:/text2sql/backend/config.py#L360) appends JSON lines containing `timestamp`, `user_name`, `user_email`, `db_id`, `question`, `final_sql`, `row_count`, `consensus_ratio`, KPI summary, and per-node durations.
-3. **Persistent Database Tracking (`backend/activity_store.py`)**:
-   - Uses **Neon / Vercel Postgres** via `psycopg` when `DATABASE_URL` (or `POSTGRES_URL` / `POSTGRES_PRISMA_URL`) is set, or automatic local SQLite (`data/activity.sqlite`) otherwise.
-   - Tables auto-created via `init_activity_store()`:
-     - `sqlmind_users`: `(id, name, email UNIQUE, first_seen_at, last_seen_at)`
-     - `sqlmind_activity`: `(id, created_at, user_name, user_email, event_type ['session'|'upload'|'delete'|'query'], db_id, question, evidence, generated_sql, row_count, status, error_message, latency_ms, details_json)`
-   - *Important Deployment Note*: `sqlmind_users` and `sqlmind_activity` persist in **Neon Postgres**, while `logs/YYYY-MM-DD/*.md` and `query_metrics.jsonl` write to local disk (persistent on a VM/container volume, ephemeral on serverless hosts unless stored in DB/object storage).
+- [`run_bootstrap`](file:///d:/text2sql/backend/bootstrap.py#L41): Idempotently copies missing starter assets from `STARTER_DATA_DIR` (`/app/starter_data`) into `/app/data` (without overwriting user uploads), then indexes any starter DB missing from `fk_graphs.json` into Qdrant before ASGI serving starts.
+- [`modal_app.py`](file:///d:/text2sql/backend/modal_app.py#L80): Packages the backend with CPU-only PyTorch + pre-baked `BAAI/bge-small-en-v1.5`, mounts `modal.Volume("sqlmind-data")` at `/app/data`, attaches `sqlmind-secrets`, runs `run_bootstrap()` cleanly on cold start, and commits `data_volume` automatically via HTTP middleware after `POST /api/upload` and `DELETE /api/databases/...` while keeping [`main.py`](file:///d:/text2sql/backend/main.py) decoupled from `modal`.
 
 ---
 
-## 4. API & CLI Reference
+## 4. System Design & Key Engineering Decisions
 
-### FastAPI Endpoints (`backend/main.py`)
+| Decision | Problem Solved | Alternative Rejected & Trade-Off |
+|---|---|---|
+| **Unified DuckDB + Zero-Copy SQLite `ATTACH`** | Avoids maintaining two SQL dialects, prompt rules, and AST validators across `.csv`/`.xlsx` and `.sqlite`/`.db`. | Dual execution engines (SQLite vs DuckDB/Pandas) cause syntax drift (`STRFTIME`, `TRY_CAST`) and complicate timeout interrupts. |
+| **Shared 2-Collection Qdrant (`db_id` filter) + `2..500` Value Gate** | Prevents per-dataset collection explosion while avoiding indexing millions of noisy IDs/timestamps/prose columns. | Unfiltered cell indexing blows up Qdrant storage & latency; per-DB collections make SaaS multi-tenancy harder to manage. |
+| **`BAAI/bge-small-en-v1.5` (384d, CPU-cached)** | High English schema/entity retrieval precision at ~33M params with zero embedding API cost or network hop per query n-gram. | 1024d models triple Qdrant RAM/search overhead; remote embedding APIs add per-phrase latency/cost on every query. |
+| **Bounded Graph Pruning (`cutoff=2`, `max=10`)** | Captures bridging junction tables without pulling an entire 20+ table schema into context, compounding DDL token savings `3x–9x`. | Vector-only table retrieval misses intermediate join tables; unbounded shortest paths drag in irrelevant tables. |
+| **3 Structural Prompt Strategies + `sqlglot` AST + Targeted Repair** | Structural diversity (`CTE`, `Subquery`, `Join`) outperforms high-temp sampling; AST qualification blocks DDL/DML/hallucinated columns pre-execution; repairing 0-row queries only on `WHERE` string literals prevents predicate relaxation hallucinations. | Blind regex filtering (`DROP|DELETE`) has bypasses/false positives; repairing every 0-row query makes LLMs drop filters to fake results. |
+| **Client-Side Deterministic `AutoChart` Engine** | Instant chart switching, 2D auto-pivoting, OLS regression, and SVG/CSV export at 0ms extra LLM latency and $0 cost. | LLM-generated Vega/Chart JSON adds 1–2s latency, token cost, and broken spec risk. |
+| **4-Platform Split (Vercel + Modal + Qdrant Cloud + Neon)** | Stays **$0/month with no credit card** while giving Python backend 2 GiB RAM, persistent `modal.Volume` disk, and zero cold-start weight downloads. | Vercel Serverless caps unzipped bundles at 250 MB (too small for PyTorch+DuckDB); Render/Koyeb Free cap RAM at 512 MB (PyTorch OOMs); Hugging Face gated new Docker Spaces behind PRO ($9/mo). |
+
+---
+
+## 5. API, CLI & Environment Variables Reference
+
+### FastAPI Endpoints ([`backend/main.py`](file:///d:/text2sql/backend/main.py))
 
 | Method & Path | Purpose |
 |---|---|
-| `GET /api/health` | Health check returning status & active model |
+| `GET /api/health` | Health check returning status & active LLM model |
 | `POST /api/session` | Validate email, upsert `sqlmind_users`, log `session` event |
-| `GET /api/activity?limit=50` | Inspect active backend (`postgres` / `sqlite`), visitor count, and latest events |
-| `GET /api/databases` | List indexed/discovered DBs, schema previews, FK edges, and 5 sample/suggested queries |
-| `GET /api/databases/{db_id}/preview?table=...&limit=5` | Execute read-only `LIMIT N` preview (capped `1..20`) for ER Table Head preview |
+| `GET /api/activity?limit=50` | Inspect active tracking backend (`postgres`/`sqlite`), user count, and recent activity |
+| `GET /api/databases` | List databases, table counts, FK edges, enriched `schema_preview` (`description`, `sample_values`), and 5 sample/suggested queries |
+| `GET /api/databases/{db_id}/preview?table=...&limit=5` | Read-only `LIMIT N` preview (`1..20`) for Table Head inspection |
 | `POST /api/upload` | Ingest `.csv`/`.xlsx`/`.sqlite`/`.db`, index vectors + FK graph, enrich schema, record `upload` event |
-| `DELETE /api/databases/{db_id}` | Delete uploaded DB file, Qdrant vectors (by `db_id`), and `fk_graphs.json` entry; log `delete` event |
-| `POST /api/query` | Run 5-node LangGraph pipeline, write audit/metrics logs, save `query` event, return SQL + result + trace |
-| `GET /api/benchmark-results` | Serve `data/benchmark_results.json` if present (hidden in UI unless generated) |
+| `DELETE /api/databases/{db_id}` | Delete uploaded DB file, Qdrant vectors (`db_id`), and `fk_graphs.json` entry; record `delete` event |
+| `POST /api/query` | Run 5-node LangGraph pipeline, write markdown/JSONL audit logs, persist `query` event, return SQL + data + full trace |
+| `GET /api/benchmark-results` | Serve `data/benchmark_results.json` if present |
 
-### CLI Commands
+### CLI & Deploy Commands
 
 ```bash
-# Index all discovered databases (uses LLM enrichment + BAAI/bge-small-en-v1.5)
+# Local indexing (uses BAAI/bge-small-en-v1.5 + schema enrichment)
 python -m backend.indexer
+python -m backend.indexer --db bollywood_movies student_club
 
-# Index specific databases
-python -m backend.indexer --db california_schools formula_1
-
-# Run benchmark comparison (Naive Full-Schema vs. 5-Node LangGraph Pipeline)
+# Run BIRD accuracy & token-reduction benchmark
 python -m backend.benchmark -n 20 --db california_schools financial formula_1
+
+# Deploy backend to Modal
+modal deploy backend/modal_app.py
 ```
+
+### Environment Variables ([`backend/config.py`](file:///d:/text2sql/backend/config.py#L54-L115), [`.env.example`](file:///d:/text2sql/.env.example))
+
+| Variable | Scope | Default / Example |
+|---|---|---|
+| `LLM_API_KEY` | Modal Secret / `.env` | Required Gemini (or OpenAI-compatible) API key |
+| `LLM_BASE_URL` | Modal Env / `.env` | `https://generativelanguage.googleapis.com/v1beta/openai/` |
+| `LLM_MODEL` | Modal Env / `.env` | `gemini-3.5-flash-lite` |
+| `LLM_TEMPERATURE` / `LLM_TIMEOUT` | Modal Env / `.env` | `0.2` / `60.0` |
+| `DATABASE_URL` | Modal Secret / `.env` | Neon `postgresql://...?sslmode=require` (empty -> local `data/activity.sqlite`) |
+| `QDRANT_URL` / `QDRANT_API_KEY` | Modal Secret / `.env` | Qdrant Cloud cluster URL + key (empty -> local `QDRANT_PATH`) |
+| `QDRANT_PATH` / `QDRANT_*_COLLECTION` | Modal Env / `.env` | `/app/data/qdrant`, `schema_index`, `value_index` |
+| `EMBEDDING_MODEL` | Modal Env / `.env` | `BAAI/bge-small-en-v1.5` |
+| `AUTO_INDEX_STARTERS` | Modal Env / `.env` | `true` (seeds & indexes missing starter DBs on cold boot) |
+| `DUCKDB_TIMEOUT_SECONDS` / `MAX_REPAIR_RETRIES` | Modal Env / `.env` | `5.0` / `2` |
+| `VITE_API_BASE` | Vercel Production Env | `https://rushikeshsk2105--sqlmind-api-fastapi-app.modal.run` (unset locally) |
 
 ---
 
-## 5. Production Deployment Guide (Modal + Neon + Qdrant Cloud + Vercel)
+## 6. Production Deployment Record & Troubleshooting Log (Vercel + Modal + Qdrant + Neon)
 
-Because the Python backend uses `sentence-transformers` (PyTorch), `duckdb`, and `qdrant-client` (which exceed Vercel's 250 MB serverless bundle limit and need >512 MB RAM), the cleanest **$0/month (no credit card required)** production architecture is:
+Exact steps executed to take SQLMind from local development to live production at zero monthly cost:
 
-1. **Neon Serverless Postgres (`neon.tech`)**: Hosts `sqlmind_users` and `sqlmind_activity` (`DATABASE_URL`).
-2. **Qdrant Cloud (`cloud.qdrant.io`, Free 1 GB)**: Hosts persistent `schema_index` and `value_index` vector collections (`QDRANT_URL`, `QDRANT_API_KEY`).
-3. **Modal (`modal.com`, Free $30/mo Starter Credits)**: Hosts [`backend/modal_app.py`](file:///d:/text2sql/backend/modal_app.py) (`@modal.asgi_app()` wrapping `backend.main:app`, 2 GB RAM, scale-to-zero `min_containers=0`, persistent `modal.Volume` `sqlmind-data` mounted at `/app/data`).
-4. **Vercel (`vercel.com`)**: Serves `frontend/` (`npm run build` -> `dist`) calling Modal cleanly via `VITE_API_BASE` (or [`frontend/vercel.json`](file:///d:/text2sql/frontend/vercel.json)).
-
-### Step-by-Step Deployment
-
-1. **Neon Postgres Setup**:
-   - Create a project on `neon.tech` and copy `postgresql://...?sslmode=require`.
-   - Zero manual migrations needed: [`init_activity_store`](file:///d:/text2sql/backend/activity_store.py#L79) creates `sqlmind_users` and `sqlmind_activity` automatically at startup.
-2. **Qdrant Cloud Setup**:
-   - Create a free 1 GB cluster on `cloud.qdrant.io` and copy `QDRANT_URL` + `QDRANT_API_KEY`.
-   - Collections and `"db_id"` keyword payload indexes are created automatically via [`_ensure_collection`](file:///d:/text2sql/backend/indexer.py#L712-L729).
-3. **Modal Backend Deployment**:
-   - Install Modal CLI and authenticate (GitHub sign-in, no credit card):
-     ```bash
-     pip install modal
-     modal setup
-     ```
-   - Create the Modal Secret `sqlmind-secrets`:
-     ```bash
-     modal secret create sqlmind-secrets \
-       LLM_API_KEY="<your-gemini-api-key>" \
-       DATABASE_URL="<your-neon-postgres-url>" \
-       QDRANT_URL="<your-qdrant-cloud-url>" \
-       QDRANT_API_KEY="<your-qdrant-api-key>"
-     ```
-   - Deploy from repo root:
-     ```bash
-     modal deploy backend/modal_app.py
-     ```
-   - Modal prints your live backend URL (e.g., `https://<workspace>--sqlmind-api-fastapi-app.modal.run`). On first boot, [`run_bootstrap`](file:///d:/text2sql/backend/bootstrap.py) seeds the starter DBs (`bollywood_movies`, `bollywood_full_github`, `student_club`, `superhero`) into `/app/data`, indexes them, and commits the `sqlmind-data` volume; any future `/api/upload` or `DELETE` commits `data_volume` automatically.
-   - Verify `https://<workspace>--sqlmind-api-fastapi-app.modal.run/api/health` and `/api/activity`.
-4. **Vercel Frontend Deployment**:
-   - Push to GitHub ([`.gitignore`](file:///d:/text2sql/.gitignore) excludes `.env`, `logs/`, `node_modules/`, `data/qdrant/`, and >100 MB BIRD SQLite files cleanly).
-   - Import repo in Vercel with **Root Directory: `frontend`**, Framework **Vite**, Build `npm run build`, Output `dist`.
-   - Set Vercel Environment Variable `VITE_API_BASE=https://<workspace>--sqlmind-api-fastapi-app.modal.run` (recommended over Vercel rewrites so longer SQL generation + repair queries never hit Vercel Hobby proxy timeouts), then deploy.
+1. **Repository & Dataset Hygiene ([`.gitignore`](file:///d:/text2sql/.gitignore))**:
+   - Protected secrets (`.env`), runtime logs (`logs/`), `node_modules/`, `data/qdrant/`, and oversized BIRD SQLite files exceeding GitHub's 100 MB file limit (`european_football_2` `570.06 MB`, `codebase_community` `459.12 MB`, `card_games` `249.69 MB`, local Qdrant `value_index/storage.sqlite` `111.72 MB`).
+   - Kept ~5.4 MB of clean starter assets (`bollywood_movies.sqlite`, `student_club.sqlite`, `superhero.sqlite`, `bollywood_full_github.duckdb`, `data/bird/dev.json`).
+2. **Neon Serverless Postgres (`neon.tech`)**:
+   - Created Neon project and supplied `DATABASE_URL` (`?sslmode=require`). Verified `init_activity_store()` auto-created `sqlmind_users` and `sqlmind_activity`, and `GET /api/activity` reports `"backend": "postgres"`.
+3. **Qdrant Cloud (`cloud.qdrant.io`)**:
+   - Provisioned a 1 GB Free Tier cluster (`QDRANT_URL`, `QDRANT_API_KEY`).
+   - Added [`create_qdrant_client`](file:///d:/text2sql/backend/indexer.py#L889) + explicit `PayloadSchemaType.KEYWORD` payload indexing on `"db_id"` inside [`_ensure_collection`](file:///d:/text2sql/backend/indexer.py#L712-L729) so remote Qdrant Server filter deletes and scoped RAG searches succeed without HTTP 400 schema-index errors.
+4. **Modal Backend ([`backend/modal_app.py`](file:///d:/text2sql/backend/modal_app.py) + [`backend/bootstrap.py`](file:///d:/text2sql/backend/bootstrap.py))**:
+   - Installed & authenticated Modal CLI (`pip install modal && modal setup`, GitHub sign-in, no credit card).
+   - Stored `LLM_API_KEY`, `DATABASE_URL`, `QDRANT_URL`, and `QDRANT_API_KEY` in Modal Secret `sqlmind-secrets`.
+   - Deployed via `modal deploy backend/modal_app.py` (`memory=2048`, `min_containers=0`, `max_containers=1`, `scaledown_window=300`, `timeout=300`). On initial wake, `bootstrap.py` seeded the starter databases into `/app/data`, indexed all 4 DBs with **5 suggested queries each** into Qdrant Cloud + `fk_graphs.json`, and committed `sqlmind-data` volume cleanly.
+   - Live API verified at `https://rushikeshsk2105--sqlmind-api-fastapi-app.modal.run/api/health`, `/api/activity`, and `/api/databases`.
+5. **Vercel Frontend (`https://sql-mind-ecru.vercel.app/`) & CORS Resolution**:
+   - Connected GitHub repository to Vercel with **Root Directory: `frontend`**, Framework **Vite**, Build `npm run build`, Output `dist`.
+   - Set **Production** env var `VITE_API_BASE=https://rushikeshsk2105--sqlmind-api-fastapi-app.modal.run` (used directly by [`apiUrl`](file:///d:/text2sql/frontend/src/App.jsx#L40) to bypass Vercel Hobby proxy timeouts via FastAPI `CORSMiddleware`).
+   - **Real Production Issue Resolved During Deploy**:
+     - *Symptom*: Submitting the Welcome modal on `https://sql-mind-ecru.vercel.app/` failed with a browser CORS error on `POST /api/session`.
+     - *Diagnosis*: Inspecting the served Vite bundle (`index-DtZ-v-p1.js` -> `index-R-5f4Zg0.js`) revealed `VITE_API_BASE` had been set to the Modal **dashboard UI URL** (`https://modal.com/apps/rushikeshsk2105/main/deployed/sqlmind-api`) instead of the ASGI runtime endpoint (`*.modal.run`). Additionally, [`vercel.json`](file:///d:/text2sql/frontend/vercel.json) rewrites still had the placeholder hostname (`502 DNS_HOSTNAME_EMPTY` on `/api/health`), and Vercel's build cache needed to be disabled on redeploy because Vite inlines `VITE_*` variables at build time.
+     - *Resolution*: Verified `OPTIONS` and `POST /api/session` returned HTTP `200` with `Access-Control-Allow-Origin: https://sql-mind-ecru.vercel.app` against `https://rushikeshsk2105--sqlmind-api-fastapi-app.modal.run`, updated **Production `VITE_API_BASE`** on Vercel, redeployed without build cache (`index-CUQAQVUQ.js`), and verified end-to-end session logging into Neon Postgres and live natural-language queries in production.

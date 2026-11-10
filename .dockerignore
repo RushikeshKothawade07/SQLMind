@@ -1,0 +1,26 @@
+.git/
+.gitignore
+.env
+.env.*
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+frontend/
+logs/
+*.log
+*.md
+
+# Exclude heavy BIRD databases and local caches from image build
+data/*
+!data/bird/
+data/bird/*
+!data/bird/dev.json
+!data/bird/dev_databases/
+data/bird/dev_databases/*
+!data/bird/dev_databases/bollywood_movies/
+!data/bird/dev_databases/student_club/
+!data/bird/dev_databases/superhero/
+!data/uploads/
+data/uploads/*
+!data/uploads/bollywood_full_github.duckdb

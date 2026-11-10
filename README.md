@@ -38,7 +38,7 @@ SQLMind lets users upload spreadsheets or databases, explore auto-discovered ER 
 | **Component** | **Live Host** | **Notes** |
 |---|---|---|
 | **Frontend UI** | **Vercel** (`https://sql-mind-ecru.vercel.app/`) | Static Vite build (`Root Directory: frontend`) calling Modal via `VITE_API_BASE` ([App.jsx](frontend/src/App.jsx)) |
-| **Backend API & Engine** | **Modal** (`https://rushikeshsk2105--sqlmind-api-fastapi-app.modal.run`) | [modal_app.py](backend/modal_app.py) (`2 GiB` RAM, scale-to-zero, `sqlmind-data` persistent volume, [bootstrap.py](backend/bootstrap.py) cold-start seeding) |
+| **Backend API & Engine** | **Modal** (`https://rushikeshsk2105--sqlmind-api-fastapi-app.modal.run`) | [modal_app.py](backend/modal_app.py) (`1.5 GiB` RAM, `cpu=0.125`, `scaledown_window=30`, `sqlmind-data` persistent volume, [bootstrap.py](backend/bootstrap.py) cold-start seeding) |
 | **Vector Store** | **Qdrant Cloud** (Free 1 GB) | Persistent `schema_index` & `value_index` scoped by `db_id` ([indexer.py](backend/indexer.py)) |
 | **User & Activity DB** | **Neon Postgres** | Auto-created `sqlmind_users` & `sqlmind_activity` ([activity_store.py](backend/activity_store.py)) |
 

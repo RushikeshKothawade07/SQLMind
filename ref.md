@@ -213,7 +213,7 @@ Exact steps executed to take SQLMind from local development to live production a
 4. **Modal Backend ([`backend/modal_app.py`](file:///d:/text2sql/backend/modal_app.py) + [`backend/bootstrap.py`](file:///d:/text2sql/backend/bootstrap.py))**:
    - Installed & authenticated Modal CLI (`pip install modal && modal setup`, GitHub sign-in, no credit card).
    - Stored `LLM_API_KEY`, `DATABASE_URL`, `QDRANT_URL`, and `QDRANT_API_KEY` in Modal Secret `sqlmind-secrets`.
-   - Deployed via `modal deploy backend/modal_app.py` (`memory=2048`, `cpu=1.0`, `min_containers=0`, `max_containers=1`, `scaledown_window=90`, `timeout=300`, `MAX_UPLOAD_MB=25`). Tuning `cpu=1.0` and `scaledown_window=90` minimizes idle Modal credit burn while preserving responsive multi-query sessions. On initial wake, `bootstrap.py` seeded the starter databases into `/app/data`, indexed all 4 DBs with **5 suggested queries each** into Qdrant Cloud + `fk_graphs.json`, and committed `sqlmind-data` volume cleanly.
+   - Deployed via `modal deploy backend/modal_app.py` (`memory=1536`, `cpu=0.125`, `min_containers=0`, `max_containers=1`, `scaledown_window=30`, `timeout=300`, `MAX_UPLOAD_MB=25`). Setting `cpu=0.125` (burst-capable up to 16+ cores when active), `memory=1536` (headroom above ~1.3 GB PyTorch+embedder footprint), and `scaledown_window=30` keeps idle cost minimal (`~$0.018/hr`) so thousands of visits fit inside Modal's `$1.00/mo` no-card credit cap. On initial wake, `bootstrap.py` seeded the starter databases into `/app/data`, indexed all 4 DBs with **5 suggested queries each** into Qdrant Cloud + `fk_graphs.json`, and committed `sqlmind-data` volume cleanly.
    - Live API verified at `https://rushikeshsk2105--sqlmind-api-fastapi-app.modal.run/api/health`, `/api/activity`, and `/api/databases`.
 5. **Vercel Frontend (`https://sql-mind-ecru.vercel.app/`) & CORS Resolution**:
    - Connected GitHub repository to Vercel with **Root Directory: `frontend`**, Framework **Vite**, Build `npm run build`, Output `dist`.
@@ -225,7 +225,7 @@ Exact steps executed to take SQLMind from local development to live production a
 
 ### Free-Tier Safeguards Summary
 
-- **Modal (`$30/mo` free credits):** `min_containers=0`, `cpu=1.0`, `scaledown_window=90`, and **no** HTTP keep-alive pings to Modal so idle time costs `$0`.
+- **Modal (`$1/mo` no-card cap / `$30/mo` w/ card):** `min_containers=0`, `cpu=0.125` (burst-capable), `memory=1536`, `scaledown_window=30`, and **no** HTTP keep-alive pings to Modal so idle time costs `$0`.
 - **Qdrant Cloud (`1 GB` free cluster):** Direct 3-day GitHub Actions cron ([`.github/workflows/keep-qdrant-alive.yml`](file:///d:/text2sql/.github/workflows/keep-qdrant-alive.yml)) keeps cluster active (`0` compute used on Modal/Neon) + `MAX_UPLOAD_MB=25` protects storage.
 - **Neon Postgres (`100 CU-hrs/mo`, `1 GB`):** Auto-suspends after 5 minutes idle; `/api/health` intentionally skips Postgres queries.
 - **Vercel (`100 GB` bandwidth):** Direct `VITE_API_BASE` routing sends all `/api/*` payloads directly to Modal, using zero Vercel proxy/serverless minutes.

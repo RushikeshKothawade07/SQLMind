@@ -84,10 +84,10 @@ image = (
     image=image,
     volumes={"/app/data": data_volume},
     secrets=[modal.Secret.from_name("sqlmind-secrets")],
-    memory=2048,
-    cpu=1.0,
+    memory=1536,
+    cpu=0.125,
     timeout=300,
-    scaledown_window=90,
+    scaledown_window=30,
     min_containers=0,
     max_containers=1,
 )

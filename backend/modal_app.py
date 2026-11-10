@@ -37,6 +37,7 @@ image = (
             "EMBEDDING_MODEL": "BAAI/bge-small-en-v1.5",
             "DUCKDB_TIMEOUT_SECONDS": "5.0",
             "MAX_REPAIR_RETRIES": "2",
+            "MAX_UPLOAD_MB": "25",
             "AUTO_INDEX_STARTERS": "true",
             "PYTHONPATH": "/app",
         }
@@ -84,9 +85,9 @@ image = (
     volumes={"/app/data": data_volume},
     secrets=[modal.Secret.from_name("sqlmind-secrets")],
     memory=2048,
-    cpu=2.0,
+    cpu=1.0,
     timeout=300,
-    scaledown_window=300,
+    scaledown_window=90,
     min_containers=0,
     max_containers=1,
 )

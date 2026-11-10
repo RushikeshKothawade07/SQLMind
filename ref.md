@@ -190,7 +190,7 @@ modal deploy backend/modal_app.py
 | `QDRANT_PATH` / `QDRANT_*_COLLECTION` | Modal Env / `.env` | `/app/data/qdrant`, `schema_index`, `value_index` |
 | `EMBEDDING_MODEL` | Modal Env / `.env` | `BAAI/bge-small-en-v1.5` |
 | `AUTO_INDEX_STARTERS` | Modal Env / `.env` | `true` (seeds & indexes missing starter DBs on cold boot) |
-| `DUCKDB_TIMEOUT_SECONDS` / `MAX_REPAIR_RETRIES` | Modal Env / `.env` | `5.0` / `2` |
+| `DUCKDB_TIMEOUT_SECONDS` / `MAX_REPAIR_RETRIES` / `MAX_UPLOAD_MB` | Modal Env / `.env` | `5.0` / `2` / `25` |
 | `VITE_API_BASE` | Vercel Production Env | `https://rushikeshsk2105--sqlmind-api-fastapi-app.modal.run` (unset locally) |
 
 ---
@@ -207,10 +207,11 @@ Exact steps executed to take SQLMind from local development to live production a
 3. **Qdrant Cloud (`cloud.qdrant.io`)**:
    - Provisioned a 1 GB Free Tier cluster (`QDRANT_URL`, `QDRANT_API_KEY`).
    - Added [`create_qdrant_client`](file:///d:/text2sql/backend/indexer.py#L889) + explicit `PayloadSchemaType.KEYWORD` payload indexing on `"db_id"` inside [`_ensure_collection`](file:///d:/text2sql/backend/indexer.py#L712-L729) so remote Qdrant Server filter deletes and scoped RAG searches succeed without HTTP 400 schema-index errors.
+   - Added [`.github/workflows/keep-qdrant-alive.yml`](file:///d:/text2sql/.github/workflows/keep-qdrant-alive.yml) (`cron: '15 9 */3 * *'`) to ping `QDRANT_URL/collections` directly every 3 days, preventing Qdrant Cloud's 7-day inactivity suspension / 28-day deletion without waking Modal or Neon.
 4. **Modal Backend ([`backend/modal_app.py`](file:///d:/text2sql/backend/modal_app.py) + [`backend/bootstrap.py`](file:///d:/text2sql/backend/bootstrap.py))**:
    - Installed & authenticated Modal CLI (`pip install modal && modal setup`, GitHub sign-in, no credit card).
    - Stored `LLM_API_KEY`, `DATABASE_URL`, `QDRANT_URL`, and `QDRANT_API_KEY` in Modal Secret `sqlmind-secrets`.
-   - Deployed via `modal deploy backend/modal_app.py` (`memory=2048`, `min_containers=0`, `max_containers=1`, `scaledown_window=300`, `timeout=300`). On initial wake, `bootstrap.py` seeded the starter databases into `/app/data`, indexed all 4 DBs with **5 suggested queries each** into Qdrant Cloud + `fk_graphs.json`, and committed `sqlmind-data` volume cleanly.
+   - Deployed via `modal deploy backend/modal_app.py` (`memory=2048`, `cpu=1.0`, `min_containers=0`, `max_containers=1`, `scaledown_window=90`, `timeout=300`, `MAX_UPLOAD_MB=25`). Tuning `cpu=1.0` and `scaledown_window=90` minimizes idle Modal credit burn while preserving responsive multi-query sessions. On initial wake, `bootstrap.py` seeded the starter databases into `/app/data`, indexed all 4 DBs with **5 suggested queries each** into Qdrant Cloud + `fk_graphs.json`, and committed `sqlmind-data` volume cleanly.
    - Live API verified at `https://rushikeshsk2105--sqlmind-api-fastapi-app.modal.run/api/health`, `/api/activity`, and `/api/databases`.
 5. **Vercel Frontend (`https://sql-mind-ecru.vercel.app/`) & CORS Resolution**:
    - Connected GitHub repository to Vercel with **Root Directory: `frontend`**, Framework **Vite**, Build `npm run build`, Output `dist`.

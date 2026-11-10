@@ -49,6 +49,7 @@ class Settings:
     activity_db_path: Path
     query_timeout_seconds: float
     max_repair_retries: int
+    max_upload_mb: int
 
 
 def get_settings() -> Settings:
@@ -113,6 +114,7 @@ def get_settings() -> Settings:
         ),
         query_timeout_seconds=float(timeout_raw),
         max_repair_retries=int(os.getenv("MAX_REPAIR_RETRIES", "2")),
+        max_upload_mb=max(1, int(os.getenv("MAX_UPLOAD_MB", "25"))),
     )
 
 

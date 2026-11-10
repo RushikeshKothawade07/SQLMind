@@ -244,9 +244,17 @@ async def upload_database(
     if not files:
         raise HTTPException(status_code=400, detail="No files uploaded.")
 
+    max_bytes = settings.max_upload_mb * 1024 * 1024
+    total_bytes = 0
     file_blobs: list[tuple[str, bytes]] = []
     for f in files:
         content = await f.read()
+        total_bytes += len(content)
+        if total_bytes > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Total upload exceeds the {settings.max_upload_mb} MB limit.",
+            )
         file_blobs.append((f.filename or "dataset.csv", content))
 
     raw_db_id = db_id.strip() or Path(file_blobs[0][0]).stem

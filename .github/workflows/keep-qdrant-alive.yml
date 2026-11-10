@@ -1,0 +1,29 @@
+name: Keep Qdrant Cloud Alive
+
+on:
+  schedule:
+    # Ping every 3 days to prevent Qdrant Cloud free tier 7-day sleep / 28-day deletion
+    # Hits Qdrant directly so Modal and Neon remain asleep ($0.00 compute used)
+    - cron: '15 9 */3 * *'
+  workflow_dispatch:
+
+jobs:
+  ping-qdrant:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Qdrant Cloud collections endpoint
+        env:
+          QDRANT_URL: ${{ secrets.QDRANT_URL }}
+          QDRANT_API_KEY: ${{ secrets.QDRANT_API_KEY }}
+        run: |
+          if [ -z "$QDRANT_URL" ] || [ -z "$QDRANT_API_KEY" ]; then
+            echo "Missing QDRANT_URL or QDRANT_API_KEY in GitHub Repository Secrets (Settings -> Secrets and variables -> Actions)."
+            exit 1
+          fi
+          base_url="${QDRANT_URL%/}"
+          code=$(curl -sS -o /tmp/qdrant_resp.json -w "%{http_code}" \
+            -H "api-key: $QDRANT_API_KEY" \
+            "$base_url/collections")
+          echo "Qdrant status: HTTP $code"
+          cat /tmp/qdrant_resp.json
+          test "$code" -eq 200

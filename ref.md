@@ -204,10 +204,12 @@ Exact steps executed to take SQLMind from local development to live production a
    - Kept ~5.4 MB of clean starter assets (`bollywood_movies.sqlite`, `student_club.sqlite`, `superhero.sqlite`, `bollywood_full_github.duckdb`, `data/bird/dev.json`).
 2. **Neon Serverless Postgres (`neon.tech`)**:
    - Created Neon project and supplied `DATABASE_URL` (`?sslmode=require`). Verified `init_activity_store()` auto-created `sqlmind_users` and `sqlmind_activity`, and `GET /api/activity` reports `"backend": "postgres"`.
-3. **Qdrant Cloud (`cloud.qdrant.io`)**:
+3. **Qdrant Cloud (`cloud.qdrant.io`) & Keep-Alive Cron**:
    - Provisioned a 1 GB Free Tier cluster (`QDRANT_URL`, `QDRANT_API_KEY`).
    - Added [`create_qdrant_client`](file:///d:/text2sql/backend/indexer.py#L889) + explicit `PayloadSchemaType.KEYWORD` payload indexing on `"db_id"` inside [`_ensure_collection`](file:///d:/text2sql/backend/indexer.py#L712-L729) so remote Qdrant Server filter deletes and scoped RAG searches succeed without HTTP 400 schema-index errors.
-   - Added [`.github/workflows/keep-qdrant-alive.yml`](file:///d:/text2sql/.github/workflows/keep-qdrant-alive.yml) (`cron: '15 9 */3 * *'`) to ping `QDRANT_URL/collections` directly every 3 days, preventing Qdrant Cloud's 7-day inactivity suspension / 28-day deletion without waking Modal or Neon.
+   - Added [`.github/workflows/keep-qdrant-alive.yml`](file:///d:/text2sql/.github/workflows/keep-qdrant-alive.yml) (`runs-on: ubuntu-24.04`, `cron: '15 9 */3 * *'`, plus manual `workflow_dispatch`):
+     - Reads GitHub Repository Secrets (`QDRANT_URL`, `QDRANT_API_KEY`), sanitizes quotes/whitespace/`KEY=` prefixes via Python `urllib.request` (eliminating `curl` exit code `3` malformed-URL errors), and pings `GET $QDRANT_URL/collections` directly every 3 days.
+     - Verified live via GitHub Actions (`Qdrant status: HTTP 200`), preventing Qdrant Cloud's 7-day suspension and 28-day deletion without waking Modal or Neon.
 4. **Modal Backend ([`backend/modal_app.py`](file:///d:/text2sql/backend/modal_app.py) + [`backend/bootstrap.py`](file:///d:/text2sql/backend/bootstrap.py))**:
    - Installed & authenticated Modal CLI (`pip install modal && modal setup`, GitHub sign-in, no credit card).
    - Stored `LLM_API_KEY`, `DATABASE_URL`, `QDRANT_URL`, and `QDRANT_API_KEY` in Modal Secret `sqlmind-secrets`.
@@ -220,3 +222,10 @@ Exact steps executed to take SQLMind from local development to live production a
      - *Symptom*: Submitting the Welcome modal on `https://sql-mind-ecru.vercel.app/` failed with a browser CORS error on `POST /api/session`.
      - *Diagnosis*: Inspecting the served Vite bundle (`index-DtZ-v-p1.js` -> `index-R-5f4Zg0.js`) revealed `VITE_API_BASE` had been set to the Modal **dashboard UI URL** (`https://modal.com/apps/rushikeshsk2105/main/deployed/sqlmind-api`) instead of the ASGI runtime endpoint (`*.modal.run`). Additionally, [`vercel.json`](file:///d:/text2sql/frontend/vercel.json) rewrites still had the placeholder hostname (`502 DNS_HOSTNAME_EMPTY` on `/api/health`), and Vercel's build cache needed to be disabled on redeploy because Vite inlines `VITE_*` variables at build time.
      - *Resolution*: Verified `OPTIONS` and `POST /api/session` returned HTTP `200` with `Access-Control-Allow-Origin: https://sql-mind-ecru.vercel.app` against `https://rushikeshsk2105--sqlmind-api-fastapi-app.modal.run`, updated **Production `VITE_API_BASE`** on Vercel, redeployed without build cache (`index-CUQAQVUQ.js`), and verified end-to-end session logging into Neon Postgres and live natural-language queries in production.
+
+### Free-Tier Safeguards Summary
+
+- **Modal (`$30/mo` free credits):** `min_containers=0`, `cpu=1.0`, `scaledown_window=90`, and **no** HTTP keep-alive pings to Modal so idle time costs `$0`.
+- **Qdrant Cloud (`1 GB` free cluster):** Direct 3-day GitHub Actions cron ([`.github/workflows/keep-qdrant-alive.yml`](file:///d:/text2sql/.github/workflows/keep-qdrant-alive.yml)) keeps cluster active (`0` compute used on Modal/Neon) + `MAX_UPLOAD_MB=25` protects storage.
+- **Neon Postgres (`100 CU-hrs/mo`, `1 GB`):** Auto-suspends after 5 minutes idle; `/api/health` intentionally skips Postgres queries.
+- **Vercel (`100 GB` bandwidth):** Direct `VITE_API_BASE` routing sends all `/api/*` payloads directly to Modal, using zero Vercel proxy/serverless minutes.
